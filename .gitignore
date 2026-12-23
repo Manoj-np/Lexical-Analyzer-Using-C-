@@ -1,0 +1,12 @@
+# Compiled binaries and object files
+a.out
+lexer
+lexer.exe
+*.o
+*.exe
+*.out
+
+# Editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db
