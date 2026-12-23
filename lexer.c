@@ -4,194 +4,87 @@
 #include <string.h>
 #include "lexer.h"
 
-/* Standard C89/C99/C11 keywords. */
+/* ---------- Lookup tables ---------- */
+
 static const char *const KEYWORDS[] = {
     "auto", "break", "case", "char", "const", "continue", "default", "do",
     "double", "else", "enum", "extern", "float", "for", "goto", "if",
-    "inline", "int", "long", "register", "restrict", "return", "short", "signed",
-    "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
-    "volatile", "while",
-    "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic",
-    "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local"
+    "int", "long", "register", "return", "short", "signed", "sizeof", "static",
+    "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while"
 };
+static const size_t NUM_KEYWORDS = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
 
-static const size_t KEYWORD_COUNT = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
-
-/* Multi-character operators ordered longest-match first. */
-static const char *const MULTI_OPERATORS[] = {
+/* Multi-char operators: 3-char first so <<= matches before <<. */
+static const char *const MULTI_OPS[] = {
     "<<=", ">>=",
     "++", "--", "+=", "-=", "*=", "/=", "%=",
     "==", "!=", ">=", "<=", "&&", "||",
     "<<", ">>", "&=", "|=", "^=", "->"
 };
+static const size_t NUM_MULTI_OPS = sizeof(MULTI_OPS) / sizeof(MULTI_OPS[0]);
 
-static const size_t MULTI_OPERATOR_COUNT = sizeof(MULTI_OPERATORS) / sizeof(MULTI_OPERATORS[0]);
+static const char SINGLE_OPS[] = "+-*/%=><&|^~!?:.";
+static const char SYMBOLS[]    = "(){}[];,";
 
-static const char SINGLE_OPERATORS[] = {
-    '+', '-', '*', '/', '%', '=', '>', '<',
-    '&', '|', '^', '~', '!', '?', ':', '.'
-};
+/* ---------- Small helper functions ---------- */
 
-static const size_t SINGLE_OPERATOR_COUNT = sizeof(SINGLE_OPERATORS) / sizeof(SINGLE_OPERATORS[0]);
-
-static const char SPECIAL_SYMBOLS[] = {
-    '(', ')', '{', '}', '[', ']', ';', ','
-};
-
-static const size_t SPECIAL_SYMBOL_COUNT = sizeof(SPECIAL_SYMBOLS) / sizeof(SPECIAL_SYMBOLS[0]);
-
-typedef struct {
-    char *ch;
-    int *line;
-    size_t top;
-    size_t capacity;
-} DelimStack;
-
-static int delim_stack_push(DelimStack *stack, char ch, int line)
+static const char *token_name(TokenType t)
 {
-    if (stack->top == stack->capacity) {
-        size_t new_cap = stack->capacity == 0 ? 16 : stack->capacity * 2;
-        char *new_ch = realloc(stack->ch, new_cap * sizeof(*new_ch));
-        if (new_ch == NULL) {
-            return 0;
-        }
-        stack->ch = new_ch;
-
-        int *new_line = realloc(stack->line, new_cap * sizeof(*new_line));
-        if (new_line == NULL) {
-            return 0;
-        }
-        stack->line = new_line;
-        stack->capacity = new_cap;
-    }
-
-    stack->ch[stack->top] = ch;
-    stack->line[stack->top] = line;
-    stack->top++;
-    return 1;
+    static const char *const NAMES[TOK_COUNT] = {
+        "KEYWORD", "IDENTIFIER", "INTEGER CONSTANT", "FLOATING CONSTANT",
+        "STRING LITERAL", "CHARACTER LITERAL", "OPERATOR", "SPECIAL SYMBOL",
+        "PREPROCESSOR DIRECTIVE", "INVALID CONSTANT", "INVALID STRING LITERAL",
+        "INVALID CHAR LITERAL", "UNKNOWN TOKEN"
+    };
+    return (unsigned int)t < (unsigned int)TOK_COUNT ? NAMES[t] : "UNKNOWN TOKEN";
 }
 
-static void delim_stack_free(DelimStack *stack)
+static char *copy_slice(const char *start, size_t len)
 {
-    free(stack->ch);
-    free(stack->line);
-    stack->ch = NULL;
-    stack->line = NULL;
-    stack->top = 0;
-    stack->capacity = 0;
-}
-
-static int is_single_operator(char ch)
-{
-    for (size_t i = 0; i < SINGLE_OPERATOR_COUNT; i++) {
-        if (ch == SINGLE_OPERATORS[i]) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int is_special_symbol(char ch)
-{
-    for (size_t i = 0; i < SPECIAL_SYMBOL_COUNT; i++) {
-        if (ch == SPECIAL_SYMBOLS[i]) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int is_ident_start(unsigned char ch)
-{
-    return isalpha(ch) || ch == '_';
-}
-
-static int is_ident_char(unsigned char ch)
-{
-    return isalnum(ch) || ch == '_';
-}
-
-static int matches_keyword_word(const char *s, const char *kw)
-{
-    size_t len = strlen(kw);
-    if (strncmp(s, kw, len) != 0) {
-        return 0;
-    }
-    return !is_ident_char((unsigned char)s[len]);
-}
-
-static char *copy_lexeme(const char *start, size_t len)
-{
-    char *copy = malloc(len + 1);
-    if (copy == NULL) {
+    char *s = malloc(len + 1);
+    if (!s) {
         return NULL;
     }
     if (len > 0) {
-        memcpy(copy, start, len);
+        memcpy(s, start, len);
     }
-    copy[len] = '\0';
-    return copy;
+    s[len] = '\0';
+    return s;
 }
 
-int is_keyword(const char *str)
+static int is_keyword(const char *word, size_t len)
 {
-    if (str == NULL) {
-        return 0;
-    }
-    for (size_t i = 0; i < KEYWORD_COUNT; i++) {
-        if (strcmp(str, KEYWORDS[i]) == 0) {
+    for (size_t i = 0; i < NUM_KEYWORDS; i++) {
+        if (strlen(KEYWORDS[i]) == len && strncmp(word, KEYWORDS[i], len) == 0) {
             return 1;
         }
     }
     return 0;
 }
 
-const char *token_type_name(TokenType type)
+static int is_word_char(unsigned char c)
 {
-    switch (type) {
-        case TOKEN_KEYWORD:           return "KEYWORD";
-        case TOKEN_IDENTIFIER:        return "IDENTIFIER";
-        case TOKEN_INTEGER_CONSTANT:  return "INTEGER CONSTANT";
-        case TOKEN_FLOATING_CONSTANT: return "FLOATING CONSTANT";
-        case TOKEN_STRING_LITERAL:    return "STRING LITERAL";
-        case TOKEN_CHAR_LITERAL:      return "CHARACTER LITERAL";
-        case TOKEN_OPERATOR:          return "OPERATOR";
-        case TOKEN_SPECIAL_SYMBOL:    return "SPECIAL SYMBOL";
-        case TOKEN_PREPROCESSOR:      return "PREPROCESSOR DIRECTIVE";
-        case TOKEN_INVALID_CONSTANT:  return "INVALID CONSTANT";
-        case TOKEN_INVALID_STRING:    return "INVALID STRING LITERAL";
-        case TOKEN_INVALID_CHAR:      return "INVALID CHAR LITERAL";
-        case TOKEN_UNKNOWN:           return "UNKNOWN TOKEN";
-        default:                      return "UNKNOWN TOKEN";
-    }
+    return isalnum(c) || c == '_';
 }
 
-void token_list_init(TokenList *list)
-{
-    list->items = NULL;
-    list->count = 0;
-    list->capacity = 0;
-}
-
-int token_list_push(TokenList *list, TokenType type, const char *start, size_t len, int line)
+/* Add a token to the growable TokenList (doubles capacity when full). */
+static int push_token(TokenList *list, TokenType type, const char *start, size_t len, int line)
 {
     if (list->count == list->capacity) {
         size_t new_cap = list->capacity == 0 ? 64 : list->capacity * 2;
-        Token *new_items = realloc(list->items, new_cap * sizeof(*new_items));
-        if (new_items == NULL) {
-            fprintf(stderr, "ERROR: Out of memory while storing tokens\n");
+        Token *tmp = realloc(list->items, new_cap * sizeof(*tmp));
+        if (!tmp) {
+            fprintf(stderr, "ERROR: Out of memory\n");
             return 0;
         }
-        list->items = new_items;
+        list->items = tmp;
         list->capacity = new_cap;
     }
-
-    char *lexeme = copy_lexeme(start, len);
-    if (lexeme == NULL) {
-        fprintf(stderr, "ERROR: Out of memory while copying token lexeme\n");
+    char *lexeme = copy_slice(start, len);
+    if (!lexeme) {
+        fprintf(stderr, "ERROR: Out of memory\n");
         return 0;
     }
-
     list->items[list->count].type = type;
     list->items[list->count].lexeme = lexeme;
     list->items[list->count].line = line;
@@ -199,141 +92,158 @@ int token_list_push(TokenList *list, TokenType type, const char *start, size_t l
     return 1;
 }
 
-void token_list_free(TokenList *list)
+/* Simple dynamic stack for checking (), {}, [] delimiters. */
+typedef struct {
+    char *ch;
+    int *line;
+    size_t top;
+    size_t cap;
+} Stack;
+
+static int stack_push(Stack *s, char c, int line)
 {
-    for (size_t i = 0; i < list->count; i++) {
-        free(list->items[i].lexeme);
+    if (s->top == s->cap) {
+        size_t new_cap = s->cap == 0 ? 16 : s->cap * 2;
+        char *nc = realloc(s->ch, new_cap * sizeof(*nc));
+        if (!nc) {
+            return 0;
+        }
+        s->ch = nc;
+        int *nl = realloc(s->line, new_cap * sizeof(*nl));
+        if (!nl) {
+            return 0;
+        }
+        s->line = nl;
+        s->cap = new_cap;
     }
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
-    list->capacity = 0;
+    s->ch[s->top] = c;
+    s->line[s->top] = line;
+    s->top++;
+    return 1;
 }
 
-int validate_filename(const char *filename)
+/* ---------- 1. File validation and reading ---------- */
+
+int is_valid_c_file(const char *filename)
 {
-    if (filename == NULL || filename[0] == '\0') {
+    if (!filename || !filename[0]) {
         return 0;
     }
-
     const char *base = filename;
-    const char *slash = strrchr(filename, '/');
-    const char *bslash = strrchr(filename, '\\');
-    if (slash != NULL && slash >= base) {
-        base = slash + 1;
+    const char *s1 = strrchr(filename, '/');
+    const char *s2 = strrchr(filename, '\\');
+    if (s1 && s1 >= base) {
+        base = s1 + 1;
     }
-    if (bslash != NULL && bslash >= base) {
-        base = bslash + 1;
+    if (s2 && s2 >= base) {
+        base = s2 + 1;
     }
-
-    const char *extension = strrchr(base, '.');
-    if (extension == NULL || extension == base) {
-        return 0;
-    }
-
-    return strcmp(extension, ".c") == 0;
+    const char *ext = strrchr(base, '.');
+    return ext != NULL && ext != base && strcmp(ext, ".c") == 0;
 }
 
-char *read_source_file(const char *filename, size_t *out_size)
+char *read_file(const char *filename, size_t *out_size)
 {
+    /* Binary mode ("rb") avoids Windows CRLF size mismatch with ftell(). */
     FILE *fp = fopen(filename, "rb");
-    if (fp == NULL) {
-        fprintf(stderr, "ERROR: Unable to open file '%s'\n", filename);
+    if (!fp) {
+        fprintf(stderr, "ERROR: Unable to open '%s'\n", filename);
         return NULL;
     }
-
     if (fseek(fp, 0, SEEK_END) != 0) {
-        fprintf(stderr, "ERROR: Unable to seek file '%s'\n", filename);
         fclose(fp);
         return NULL;
     }
-
-    long size = ftell(fp);
-    if (size < 0) {
-        fprintf(stderr, "ERROR: Unable to determine size of file '%s'\n", filename);
+    long len = ftell(fp);
+    if (len < 0) {
         fclose(fp);
         return NULL;
     }
-
     rewind(fp);
 
-    char *buffer = malloc((size_t)size + 1);
-    if (buffer == NULL) {
+    char *buf = malloc((size_t)len + 1);
+    if (!buf) {
         fprintf(stderr, "ERROR: Memory allocation failed\n");
         fclose(fp);
         return NULL;
     }
-
-    size_t bytes_read = 0;
-    if (size > 0) {
-        bytes_read = fread(buffer, 1, (size_t)size, fp);
-    }
-
-    if (ferror(fp) || bytes_read != (size_t)size) {
-        fprintf(stderr, "ERROR: Unable to read complete file '%s'\n", filename);
-        free(buffer);
+    size_t got = len > 0 ? fread(buf, 1, (size_t)len, fp) : 0;
+    if (ferror(fp) || got != (size_t)len) {
+        fprintf(stderr, "ERROR: Failed to read '%s'\n", filename);
+        free(buf);
         fclose(fp);
         return NULL;
     }
-
-    buffer[bytes_read] = '\0';
+    buf[got] = '\0';
     fclose(fp);
 
-    if (out_size != NULL) {
-        *out_size = bytes_read;
+    if (out_size) {
+        *out_size = got;
     }
-
-    return buffer;
+    return buf;
 }
 
-int remove_comments(char *data)
+/* ---------- 2. In-place comment & space removal (two pointers) ---------- */
+
+/* Copy a "..." or '...' literal verbatim, respecting backslash escapes. */
+static void copy_quoted(const char **src, char **dst, int *line)
 {
-    const char *src = data;
-    char *dst = data;
+    char quote = **src;
+    *(*dst)++ = *(*src)++;          /* copy opening quote first */
+
+    while (**src != '\0') {
+        if (**src == '\\' && (*src)[1] != '\0') {
+            *(*dst)++ = *(*src)++;
+            if (**src == '\r' && (*src)[1] == '\n') {
+                (*src)++;
+            }
+            if (**src == '\n' && line) {
+                (*line)++;
+            }
+            *(*dst)++ = *(*src)++;
+        } else if (**src == quote) {
+            *(*dst)++ = *(*src)++;
+            break;
+        } else if (**src == '\r' || **src == '\n') {
+            if (**src == '\r' && (*src)[1] == '\n') {
+                (*src)++;
+            }
+            *(*dst)++ = '\n';
+            (*src)++;
+            if (line) {
+                (*line)++;
+            }
+            break;                  /* unclosed literal stops at newline */
+        } else {
+            *(*dst)++ = *(*src)++;
+        }
+    }
+}
+
+int remove_comments(char *code)
+{
+    const char *src = code;
+    char *dst = code;
     int line = 1;
     int errors = 0;
 
     while (*src != '\0') {
         if (*src == '"' || *src == '\'') {
-            char quote = *src;
-            *dst++ = *src++;
-
-            while (*src != '\0') {
-                if (*src == '\\') {
-                    *dst++ = *src++;
-                    if (*src != '\0') {
-                        if (*src == '\n') {
-                            line++;
-                        }
-                        *dst++ = *src++;
-                    }
-                } else if (*src == quote) {
-                    *dst++ = *src++;
-                    break;
-                } else if (*src == '\n') {
-                    *dst++ = *src++;
-                    line++;
-                    break;
-                } else {
-                    *dst++ = *src++;
-                }
-            }
+            copy_quoted(&src, &dst, &line);
         } else if (src[0] == '/' && src[1] == '/') {
+            /* Single-line comment: skip until newline. */
             src += 2;
             while (*src != '\0' && *src != '\n' && *src != '\r') {
                 src++;
             }
         } else if (src[0] == '/' && src[1] == '*') {
+            /* Multi-line comment: emit one space so tokens don't merge. */
             int start_line = line;
             int closed = 0;
             src += 2;
-
-            /* Separate adjacent tokens so removing a comment does not merge them. */
-            if (dst > data && dst[-1] != ' ' && dst[-1] != '\t' &&
-                dst[-1] != '\n' && dst[-1] != '\r') {
+            if (dst > code && dst[-1] != ' ' && dst[-1] != '\t' && dst[-1] != '\n') {
                 *dst++ = ' ';
             }
-
             while (*src != '\0') {
                 if (src[0] == '*' && src[1] == '/') {
                     src += 2;
@@ -341,15 +251,13 @@ int remove_comments(char *data)
                     break;
                 }
                 if (*src == '\n') {
-                    *dst++ = *src;
+                    *dst++ = '\n';  /* keep newlines for accurate line numbers */
                     line++;
                 }
                 src++;
             }
-
             if (!closed) {
-                fprintf(stderr, "ERROR: Unterminated multi-line comment starting at line %d\n",
-                        start_line);
+                fprintf(stderr, "ERROR: Unterminated comment at line %d\n", start_line);
                 errors++;
             }
         } else {
@@ -359,290 +267,223 @@ int remove_comments(char *data)
             *dst++ = *src++;
         }
     }
-
     *dst = '\0';
     return errors;
 }
 
-void remove_extra_spaces(char *data)
+void remove_extra_spaces(char *code)
 {
-    const char *src = data;
-    char *dst = data;
+    const char *src = code;
+    char *dst = code;
     int pending_space = 0;
 
     while (*src != '\0') {
         if (*src == '"' || *src == '\'') {
-            char quote = *src;
-            if (pending_space && dst > data && dst[-1] != '\n') {
+            if (pending_space && dst > code && dst[-1] != '\n') {
                 *dst++ = ' ';
             }
             pending_space = 0;
-
-            /* Copy opening quote first so closing check doesn't exit immediately. */
-            *dst++ = *src++;
-
-            while (*src != '\0') {
-                if (*src == '\\' && src[1] != '\0') {
-                    *dst++ = *src++;
-                    if (*src == '\r' && src[1] == '\n') {
-                        src++;
-                    }
-                    *dst++ = *src++;
-                } else if (*src == quote) {
-                    *dst++ = *src++;
-                    break;
-                } else if (*src == '\r' || *src == '\n') {
-                    if (*src == '\r' && src[1] == '\n') {
-                        src++;
-                    }
-                    *dst++ = '\n';
-                    src++;
-                    pending_space = 0;
-                    break;
-                } else {
-                    *dst++ = *src++;
-                }
-            }
+            copy_quoted(&src, &dst, NULL);
         } else if (*src == ' ' || *src == '\t') {
             pending_space = 1;
             src++;
         } else if (*src == '\r' || *src == '\n') {
             if (*src == '\r' && src[1] == '\n') {
-                src++;
+                src++;              /* turn CRLF into single LF */
             }
             *dst++ = '\n';
             src++;
             pending_space = 0;
         } else {
-            if (pending_space && dst > data && dst[-1] != '\n') {
+            if (pending_space && dst > code && dst[-1] != '\n') {
                 *dst++ = ' ';
             }
             pending_space = 0;
             *dst++ = *src++;
         }
     }
-
     *dst = '\0';
 }
 
-static const char *scan_number(const char *p, TokenType *out_type)
+/* ---------- 3. Number scanner & missing-semicolon check ---------- */
+
+static const char *scan_number(const char *p, TokenType *type)
 {
     const char *start = p;
     int is_float = 0;
     int invalid = 0;
 
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        /* Hex literal: 0x1A */
         p += 2;
-        int hex_digits = 0;
+        if (!isxdigit((unsigned char)*p)) {
+            invalid = 1;
+        }
         while (isxdigit((unsigned char)*p)) {
-            hex_digits++;
             p++;
         }
-        if (hex_digits == 0) {
-            invalid = 1;
-        }
-        /* Optional integer suffixes (u/U, l/L, ll/LL). */
-        int u_count = 0;
-        int l_count = 0;
-        while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
-            if (*p == 'u' || *p == 'U') {
-                u_count++;
-            } else {
-                l_count++;
-            }
-            p++;
-        }
-        if (u_count > 1 || l_count > 2) {
-            invalid = 1;
-        }
-        if (is_ident_char((unsigned char)*p) || *p == '.') {
-            invalid = 1;
-            while (is_ident_char((unsigned char)*p) || *p == '.') {
-                p++;
-            }
-        }
-        *out_type = invalid ? TOKEN_INVALID_CONSTANT : TOKEN_INTEGER_CONSTANT;
-        return p;
-    }
-
-    if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+    } else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+        /* Binary literal: 0b1010 */
         p += 2;
-        int bin_digits = 0;
+        if (*p != '0' && *p != '1') {
+            invalid = 1;
+        }
         while (*p == '0' || *p == '1') {
-            bin_digits++;
             p++;
         }
-        if (bin_digits == 0) {
-            invalid = 1;
-        }
-        int u_count = 0;
-        int l_count = 0;
-        while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
-            if (*p == 'u' || *p == 'U') {
-                u_count++;
-            } else {
-                l_count++;
-            }
-            p++;
-        }
-        if (u_count > 1 || l_count > 2) {
-            invalid = 1;
-        }
-        if (is_ident_char((unsigned char)*p) || *p == '.') {
-            invalid = 1;
-            while (is_ident_char((unsigned char)*p) || *p == '.') {
-                p++;
-            }
-        }
-        *out_type = invalid ? TOKEN_INVALID_CONSTANT : TOKEN_INTEGER_CONSTANT;
-        return p;
-    }
-
-    int dot_count = 0;
-    int has_octal_invalid = 0;
-    int int_digits = 0;
-
-    while (isdigit((unsigned char)*p) || *p == '.') {
-        if (*p == '.') {
-            dot_count++;
-            if (dot_count > 1) {
-                invalid = 1;
-            }
-        } else {
-            if (dot_count == 0) {
+    } else {
+        /* Decimal, octal, or floating-point literal */
+        int dots = 0, int_digits = 0, bad_octal = 0;
+        while (isdigit((unsigned char)*p) || *p == '.') {
+            if (*p == '.') {
+                dots++;
+                if (dots > 1) {
+                    invalid = 1;
+                }
+            } else if (dots == 0) {
                 int_digits++;
                 if (*start == '0' && (*p == '8' || *p == '9')) {
-                    has_octal_invalid = 1;
+                    bad_octal = 1;
                 }
             }
-        }
-        p++;
-    }
-
-    if (dot_count == 1) {
-        is_float = 1;
-    }
-
-    /* Optional scientific exponent (e/E [+/-] digits). */
-    if (*p == 'e' || *p == 'E') {
-        is_float = 1;
-        p++;
-        if (*p == '+' || *p == '-') {
             p++;
         }
-        int exp_digits = 0;
-        while (isdigit((unsigned char)*p)) {
-            exp_digits++;
+        is_float = (dots == 1);
+
+        if (*p == 'e' || *p == 'E') {
+            is_float = 1;
             p++;
+            if (*p == '+' || *p == '-') {
+                p++;
+            }
+            if (!isdigit((unsigned char)*p)) {
+                invalid = 1;
+            }
+            while (isdigit((unsigned char)*p)) {
+                p++;
+            }
         }
-        if (exp_digits == 0) {
+        if (!is_float && int_digits > 1 && *start == '0' && bad_octal) {
             invalid = 1;
         }
     }
 
-    if (!is_float && int_digits > 1 && *start == '0' && has_octal_invalid) {
-        invalid = 1;
-    }
-
-    /* Optional numeric suffixes. */
+    /* Optional suffix: f/F/l/L for floats, u/U and up to two l/L for ints. */
     if (is_float) {
         if (*p == 'f' || *p == 'F' || *p == 'l' || *p == 'L') {
             p++;
         }
     } else {
-        int u_count = 0;
-        int l_count = 0;
+        int u = 0, l = 0;
         while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
             if (*p == 'u' || *p == 'U') {
-                u_count++;
+                u++;
             } else {
-                l_count++;
+                l++;
             }
             p++;
         }
-        if (u_count > 1 || l_count > 2) {
+        if (u > 1 || l > 2) {
             invalid = 1;
         }
     }
 
-    if (is_ident_char((unsigned char)*p) || *p == '.') {
+    /* Trailing junk like "12abc" or "12.3.4" makes the constant invalid. */
+    if (is_word_char((unsigned char)*p) || *p == '.') {
         invalid = 1;
-        while (is_ident_char((unsigned char)*p) || *p == '.') {
+        while (is_word_char((unsigned char)*p) || *p == '.') {
             p++;
         }
     }
 
-    if (invalid) {
-        *out_type = TOKEN_INVALID_CONSTANT;
-    } else if (is_float) {
-        *out_type = TOKEN_FLOATING_CONSTANT;
-    } else {
-        *out_type = TOKEN_INTEGER_CONSTANT;
-    }
-
+    *type = invalid ? TOK_INVALID_NUM : (is_float ? TOK_FLOAT : TOK_INT);
     return p;
 }
 
-int tokenize(const char *data, TokenList *tokens)
+static int is_ctrl_keyword(const char *s, const char *kw)
 {
-    const char *p = data;
-    int line_count = 1;
-    int error_count = 0;
-    DelimStack stack = { NULL, NULL, 0, 0 };
+    size_t len = strlen(kw);
+    return strncmp(s, kw, len) == 0 && !is_word_char((unsigned char)s[len]);
+}
+
+static int check_semicolon(const char *code, size_t pos, int line)
+{
+    size_t i = pos;
+    while (i > 0 && (code[i - 1] == ' ' || code[i - 1] == '\t' || code[i - 1] == '\r')) {
+        i--;
+    }
+    if (i == 0 || code[i - 1] == '\n') {
+        return 0;                   /* empty line */
+    }
+    if (strchr(";{}:),\\+-*/%=&|^<>?", code[i - 1]) != NULL) {
+        return 0;                   /* valid line ending */
+    }
+
+    size_t start = i - 1;
+    while (start > 0 && code[start - 1] != '\n') {
+        start--;
+    }
+    while (code[start] == ' ' || code[start] == '\t') {
+        start++;
+    }
+    const char *s = &code[start];
+    if (*s == '#' || is_ctrl_keyword(s, "if") || is_ctrl_keyword(s, "else") ||
+        is_ctrl_keyword(s, "for") || is_ctrl_keyword(s, "while") ||
+        is_ctrl_keyword(s, "do") || is_ctrl_keyword(s, "switch") ||
+        is_ctrl_keyword(s, "case") || is_ctrl_keyword(s, "default")) {
+        return 0;
+    }
+
+    fprintf(stderr, "ERROR: Missing ';' at line %d\n", line);
+    return 1;
+}
+
+/* ---------- 4. Main tokenizer ---------- */
+
+int tokenize(const char *code, TokenList *tokens)
+{
+    const char *p = code;
+    int line = 1;
+    int errors = 0;
+    Stack stack = { NULL, NULL, 0, 0 };
 
     while (*p != '\0') {
-        unsigned char ch = (unsigned char)*p;
+        unsigned char c = (unsigned char)*p;
 
-        if (is_ident_start(ch)) {
+        if (isalpha(c) || c == '_') {
+            /* Keyword or Identifier */
             const char *start = p;
-            int start_line = line_count;
-            while (is_ident_char((unsigned char)*p)) {
+            while (is_word_char((unsigned char)*p)) {
                 p++;
             }
-
             size_t len = (size_t)(p - start);
-            char *word = copy_lexeme(start, len);
-            if (word == NULL) {
-                fprintf(stderr, "ERROR: Out of memory during identifier scan\n");
-                error_count++;
+            TokenType t = is_keyword(start, len) ? TOK_KEYWORD : TOK_IDENTIFIER;
+            if (!push_token(tokens, t, start, len, line)) {
+                errors++;
                 break;
             }
-
-            TokenType type = is_keyword(word) ? TOKEN_KEYWORD : TOKEN_IDENTIFIER;
-            free(word);
-
-            if (!token_list_push(tokens, type, start, len, start_line)) {
-                error_count++;
-                break;
-            }
-        } else if (isdigit(ch) || (ch == '.' && isdigit((unsigned char)p[1]))) {
+        } else if (isdigit(c) || (c == '.' && isdigit((unsigned char)p[1]))) {
+            /* Numeric constant */
             const char *start = p;
-            int start_line = line_count;
-            TokenType type = TOKEN_INTEGER_CONSTANT;
-            p = scan_number(p, &type);
-
-            if (type == TOKEN_INVALID_CONSTANT) {
-                error_count++;
+            TokenType t = TOK_INT;
+            p = scan_number(p, &t);
+            if (t == TOK_INVALID_NUM) {
+                errors++;
             }
-            if (!token_list_push(tokens, type, start, (size_t)(p - start), start_line)) {
-                error_count++;
+            if (!push_token(tokens, t, start, (size_t)(p - start), line)) {
+                errors++;
                 break;
             }
-        } else if (ch == '"') {
-            const char *start = p;
-            int start_line = line_count;
-            int closed = 0;
-            p++;
-
+        } else if (c == '"') {
+            /* String literal */
+            const char *start = p++;
+            int start_line = line, closed = 0;
             while (*p != '\0' && *p != '\n') {
-                if (*p == '\\') {
-                    p++;
-                    if (*p == '\n') {
-                        line_count++;
-                        p++;
-                    } else if (*p != '\0') {
-                        p++;
+                if (*p == '\\' && p[1] != '\0') {
+                    if (p[1] == '\n') {
+                        line++;
                     }
+                    p += 2;
                 } else if (*p == '"') {
                     p++;
                     closed = 1;
@@ -651,343 +492,247 @@ int tokenize(const char *data, TokenList *tokens)
                     p++;
                 }
             }
-
-            TokenType type = closed ? TOKEN_STRING_LITERAL : TOKEN_INVALID_STRING;
             if (!closed) {
-                error_count++;
+                errors++;
             }
-            if (!token_list_push(tokens, type, start, (size_t)(p - start), start_line)) {
-                error_count++;
+            if (!push_token(tokens, closed ? TOK_STRING : TOK_INVALID_STR,
+                            start, (size_t)(p - start), start_line)) {
+                errors++;
                 break;
             }
-        } else if (ch == '\'') {
-            const char *start = p;
-            int start_line = line_count;
-            int char_count = 0;
-            int invalid_escape = 0;
-            p++;
-
+        } else if (c == '\'') {
+            /* Character literal */
+            const char *start = p++;
+            int chars = 0, closed = 0, bad_esc = 0;
             while (*p != '\0' && *p != '\'' && *p != '\n') {
                 if (*p == '\\') {
                     p++;
                     if (*p == 'x') {
                         p++;
-                        int hex_count = 0;
+                        int n = 0;
                         while (isxdigit((unsigned char)*p)) {
-                            hex_count++;
                             p++;
+                            n++;
                         }
-                        if (hex_count == 0) {
-                            invalid_escape = 1;
+                        if (n == 0) {
+                            bad_esc = 1;
                         }
-                        char_count++;
                     } else if (*p >= '0' && *p <= '7') {
-                        int oct_count = 0;
-                        while (*p >= '0' && *p <= '7' && oct_count < 3) {
-                            oct_count++;
+                        for (int n = 0; n < 3 && *p >= '0' && *p <= '7'; n++) {
                             p++;
                         }
-                        char_count++;
                     } else if (*p != '\0' && *p != '\n') {
                         p++;
-                        char_count++;
                     } else {
-                        invalid_escape = 1;
+                        bad_esc = 1;
                     }
+                    chars++;
                 } else {
                     p++;
-                    char_count++;
+                    chars++;
                 }
             }
-
-            int closed = 0;
             if (*p == '\'') {
                 p++;
                 closed = 1;
             }
-
-            int valid = closed && !invalid_escape && char_count == 1;
-            if (!valid) {
-                error_count++;
+            int ok = closed && !bad_esc && chars == 1;
+            if (!ok) {
+                errors++;
             }
-            if (!token_list_push(tokens,
-                                 valid ? TOKEN_CHAR_LITERAL : TOKEN_INVALID_CHAR,
-                                 start, (size_t)(p - start), start_line)) {
-                error_count++;
+            if (!push_token(tokens, ok ? TOK_CHAR : TOK_INVALID_CHAR,
+                            start, (size_t)(p - start), line)) {
+                errors++;
                 break;
             }
-        } else if (ch == '#') {
+        } else if (c == '#') {
+            /* Preprocessor directive (supports trailing '\' continuation). */
             const char *start = p;
-            int start_line = line_count;
-
+            int start_line = line;
             while (*p != '\0' && *p != '\n') {
                 if (*p == '\\' && p[1] == '\n') {
                     p += 2;
-                    line_count++;
-                    continue;
+                    line++;
+                } else {
+                    p++;
                 }
-                p++;
             }
-
-            if (!token_list_push(tokens, TOKEN_PREPROCESSOR, start, (size_t)(p - start), start_line)) {
-                error_count++;
+            if (!push_token(tokens, TOK_PREPROCESSOR, start, (size_t)(p - start), start_line)) {
+                errors++;
                 break;
             }
-        } else if (is_single_operator((char)ch)) {
-            size_t match_len = 0;
-            for (size_t j = 0; j < MULTI_OPERATOR_COUNT; j++) {
-                size_t len = strlen(MULTI_OPERATORS[j]);
-                if (strncmp(p, MULTI_OPERATORS[j], len) == 0) {
-                    match_len = len;
+        } else if (strchr(SINGLE_OPS, (char)c) != NULL) {
+            /* Operator: match longest multi-char operator first. */
+            size_t len = 1;
+            for (size_t i = 0; i < NUM_MULTI_OPS; i++) {
+                size_t mlen = strlen(MULTI_OPS[i]);
+                if (strncmp(p, MULTI_OPS[i], mlen) == 0) {
+                    len = mlen;
                     break;
                 }
             }
-
-            if (match_len == 0) {
-                match_len = 1;
-            }
-
-            if (!token_list_push(tokens, TOKEN_OPERATOR, p, match_len, line_count)) {
-                error_count++;
+            if (!push_token(tokens, TOK_OPERATOR, p, len, line)) {
+                errors++;
                 break;
             }
-            p += match_len;
-        } else if (is_special_symbol((char)ch)) {
-            if (!token_list_push(tokens, TOKEN_SPECIAL_SYMBOL, p, 1, line_count)) {
-                error_count++;
+            p += len;
+        } else if (strchr(SYMBOLS, (char)c) != NULL) {
+            /* Special symbol + delimiter matching */
+            if (!push_token(tokens, TOK_SYMBOL, p, 1, line)) {
+                errors++;
                 break;
             }
-
-            if (ch == '(' || ch == '{' || ch == '[') {
-                if (!delim_stack_push(&stack, (char)ch, line_count)) {
-                    fprintf(stderr, "ERROR: Out of memory for delimiter stack\n");
-                    error_count++;
+            if (c == '(' || c == '{' || c == '[') {
+                if (!stack_push(&stack, (char)c, line)) {
+                    errors++;
                     break;
                 }
-            } else if (ch == ')' || ch == '}' || ch == ']') {
-                if (ch == '}') {
-                    error_count += check_missing_semicolon(data, (size_t)(p - data), line_count);
+            } else if (c == ')' || c == '}' || c == ']') {
+                if (c == '}') {
+                    errors += check_semicolon(code, (size_t)(p - code), line);
                 }
-
                 if (stack.top == 0) {
                     fprintf(stderr, "ERROR: Extra closing delimiter '%c' at line %d\n",
-                            (char)ch, line_count);
-                    error_count++;
+                            (char)c, line);
+                    errors++;
                 } else {
                     char open = stack.ch[stack.top - 1];
-                    if ((open == '(' && ch == ')') ||
-                        (open == '{' && ch == '}') ||
-                        (open == '[' && ch == ']')) {
-                        stack.top--;
-                    } else {
-                        fprintf(stderr, "ERROR: Mismatched delimiter '%c' at line %d (expected match for '%c' from line %d)\n",
-                                (char)ch, line_count, open, stack.line[stack.top - 1]);
-                        stack.top--;
-                        error_count++;
+                    int open_line = stack.line[stack.top - 1];
+                    stack.top--;
+                    if (!((open == '(' && c == ')') ||
+                          (open == '{' && c == '}') ||
+                          (open == '[' && c == ']'))) {
+                        fprintf(stderr,
+                                "ERROR: Mismatched delimiter '%c' at line %d (expected match for '%c' from line %d)\n",
+                                (char)c, line, open, open_line);
+                        errors++;
                     }
                 }
             }
-
             p++;
-        } else if (ch == '\n') {
-            error_count += check_missing_semicolon(data, (size_t)(p - data), line_count);
-            line_count++;
+        } else if (c == '\n') {
+            errors += check_semicolon(code, (size_t)(p - code), line);
+            line++;
             p++;
-        } else if (isspace(ch)) {
+        } else if (isspace(c)) {
             p++;
         } else {
-            error_count++;
-            if (!token_list_push(tokens, TOKEN_UNKNOWN, p, 1, line_count)) {
+            errors++;
+            if (!push_token(tokens, TOK_UNKNOWN, p, 1, line)) {
                 break;
             }
             p++;
         }
     }
 
-    /* Check the last line if the file does not end with a newline. */
-    if (p > data && p[-1] != '\n') {
-        error_count += check_missing_semicolon(data, (size_t)(p - data), line_count);
+    /* Check last line if file didn't end with newline. */
+    if (p > code && p[-1] != '\n') {
+        errors += check_semicolon(code, (size_t)(p - code), line);
     }
 
+    /* Report any unclosed opening delimiters. */
     while (stack.top > 0) {
         stack.top--;
         char open = stack.ch[stack.top];
-        char expected = open == '(' ? ')' : (open == '{' ? '}' : ']');
+        char need = open == '(' ? ')' : (open == '{' ? '}' : ']');
         fprintf(stderr, "ERROR: Missing '%c' for '%c' opened at line %d\n",
-                expected, open, stack.line[stack.top]);
-        error_count++;
+                need, open, stack.line[stack.top]);
+        errors++;
     }
 
-    delim_stack_free(&stack);
-    return error_count;
+    free(stack.ch);
+    free(stack.line);
+    return errors;
 }
+
+/* ---------- 5. Symbol table ---------- */
+
+int build_symbol_table(SymbolTable *table, const TokenList *tokens)
+{
+    for (size_t i = 0; i < tokens->count; i++) {
+        if (tokens->items[i].type != TOK_IDENTIFIER) {
+            continue;
+        }
+        const char *name = tokens->items[i].lexeme;
+        int is_func = (i + 1 < tokens->count &&
+                       tokens->items[i + 1].type == TOK_SYMBOL &&
+                       strcmp(tokens->items[i + 1].lexeme, "(") == 0);
+
+        /* If already in table, just update count (and kind if function). */
+        size_t j = 0;
+        while (j < table->count && strcmp(table->items[j].name, name) != 0) {
+            j++;
+        }
+        if (j < table->count) {
+            table->items[j].count++;
+            if (is_func) {
+                table->items[j].kind = "function";
+            }
+            continue;
+        }
+
+        /* Otherwise grow table if full and insert new symbol. */
+        if (table->count == table->capacity) {
+            size_t new_cap = table->capacity == 0 ? 16 : table->capacity * 2;
+            Symbol *tmp = realloc(table->items, new_cap * sizeof(*tmp));
+            if (!tmp) {
+                fprintf(stderr, "ERROR: Out of memory\n");
+                return 0;
+            }
+            table->items = tmp;
+            table->capacity = new_cap;
+        }
+        char *copy = copy_slice(name, strlen(name));
+        if (!copy) {
+            fprintf(stderr, "ERROR: Out of memory\n");
+            return 0;
+        }
+        table->items[table->count].name = copy;
+        table->items[table->count].kind = is_func ? "function" : "identifier";
+        table->items[table->count].first_line = tokens->items[i].line;
+        table->items[table->count].count = 1;
+        table->count++;
+    }
+    return 1;
+}
+
+/* ---------- 6. Printing & memory cleanup ---------- */
 
 void print_tokens(const TokenList *tokens)
 {
-    printf("\n");
-    printf("-------------------------------------------------------------------------\n");
+    printf("\n-------------------------------------------------------------------------\n");
     printf("%-25s %-30s %10s\n", "LEXEME", "TOKEN", "LINE NO.");
     printf("-------------------------------------------------------------------------\n");
-
     for (size_t i = 0; i < tokens->count; i++) {
         printf("%-25s %-30s %10d\n",
                tokens->items[i].lexeme,
-               token_type_name(tokens->items[i].type),
+               token_name(tokens->items[i].type),
                tokens->items[i].line);
     }
-
     printf("-------------------------------------------------------------------------\n");
 }
 
-void print_summary(const TokenList *tokens, int error_count)
+void print_summary(const TokenList *tokens, int errors)
 {
-    size_t counts[TOKEN_TYPE_COUNT];
-    for (size_t i = 0; i < (size_t)TOKEN_TYPE_COUNT; i++) {
-        counts[i] = 0;
-    }
-
+    size_t counts[TOK_COUNT] = { 0 };
     for (size_t i = 0; i < tokens->count; i++) {
         unsigned int idx = (unsigned int)tokens->items[i].type;
-        if (idx < (unsigned int)TOKEN_TYPE_COUNT) {
+        if (idx < (unsigned int)TOK_COUNT) {
             counts[idx]++;
         }
     }
-
     printf("\n------- TOKEN SUMMARY -------\n");
-    for (size_t i = 0; i < (size_t)TOKEN_TYPE_COUNT; i++) {
+    for (size_t i = 0; i < (size_t)TOK_COUNT; i++) {
         if (counts[i] > 0) {
-            printf("%-26s: %lu\n", token_type_name((TokenType)i), (unsigned long)counts[i]);
+            printf("%-26s: %lu\n", token_name((TokenType)i), (unsigned long)counts[i]);
         }
     }
     printf("-------------------------------------------------------------------------\n");
     printf("Total tokens : %lu\n", (unsigned long)tokens->count);
-    printf("Total errors : %d\n", error_count);
+    printf("Total errors : %d\n", errors);
 }
 
-int check_missing_semicolon(const char *data, size_t pos, int line_count)
-{
-    if (pos == 0) {
-        return 0;
-    }
-
-    size_t i = pos;
-    while (i > 0) {
-        char prev = data[i - 1];
-        if (prev == ' ' || prev == '\t' || prev == '\r') {
-            i--;
-        } else {
-            break;
-        }
-    }
-
-    /* Empty line. */
-    if (i == 0 || data[i - 1] == '\n') {
-        return 0;
-    }
-
-    char last = data[i - 1];
-    /* Valid statement endings or line continuations / wrapped expressions. */
-    if (last == ';' || last == '{' || last == '}' || last == ':' ||
-        last == ')' || last == ',' || last == '\\' || last == '+' ||
-        last == '-' || last == '*' || last == '/' || last == '%' ||
-        last == '=' || last == '&' || last == '|' || last == '^' ||
-        last == '<' || last == '>' || last == '?') {
-        return 0;
-    }
-
-    size_t start = i - 1;
-    while (start > 0 && data[start - 1] != '\n') {
-        start--;
-    }
-    while (data[start] == ' ' || data[start] == '\t') {
-        start++;
-    }
-
-    /* Ignore preprocessor directives. */
-    if (data[start] == '#') {
-        return 0;
-    }
-
-    /* Ignore control-flow headers (matching full keywords only). */
-    const char *line_start = &data[start];
-    if (matches_keyword_word(line_start, "if") ||
-        matches_keyword_word(line_start, "else") ||
-        matches_keyword_word(line_start, "for") ||
-        matches_keyword_word(line_start, "while") ||
-        matches_keyword_word(line_start, "do") ||
-        matches_keyword_word(line_start, "switch") ||
-        matches_keyword_word(line_start, "case") ||
-        matches_keyword_word(line_start, "default")) {
-        return 0;
-    }
-
-    fprintf(stderr, "ERROR: Missing ';' at line %d\n", line_count);
-    return 1;
-}
-
-void symbol_table_init(SymbolTable *table)
-{
-    table->entries = NULL;
-    table->count = 0;
-    table->capacity = 0;
-}
-
-int symbol_table_build(SymbolTable *table, const TokenList *tokens)
-{
-    for (size_t i = 0; i < tokens->count; i++) {
-        if (tokens->items[i].type != TOKEN_IDENTIFIER) {
-            continue;
-        }
-
-        const char *name = tokens->items[i].lexeme;
-        int is_func = (i + 1 < tokens->count &&
-                       tokens->items[i + 1].type == TOKEN_SPECIAL_SYMBOL &&
-                       strcmp(tokens->items[i + 1].lexeme, "(") == 0);
-
-        size_t found_idx = table->count;
-        for (size_t j = 0; j < table->count; j++) {
-            if (strcmp(table->entries[j].name, name) == 0) {
-                found_idx = j;
-                break;
-            }
-        }
-
-        if (found_idx < table->count) {
-            table->entries[found_idx].count++;
-            if (is_func) {
-                table->entries[found_idx].kind = "function";
-            }
-        } else {
-            if (table->count == table->capacity) {
-                size_t new_cap = table->capacity == 0 ? 16 : table->capacity * 2;
-                SymbolEntry *new_entries = realloc(table->entries,
-                                                   new_cap * sizeof(*new_entries));
-                if (new_entries == NULL) {
-                    fprintf(stderr, "ERROR: Out of memory while building symbol table\n");
-                    return 0;
-                }
-                table->entries = new_entries;
-                table->capacity = new_cap;
-            }
-
-            char *copy = copy_lexeme(name, strlen(name));
-            if (copy == NULL) {
-                fprintf(stderr, "ERROR: Out of memory while copying symbol name\n");
-                return 0;
-            }
-
-            table->entries[table->count].name = copy;
-            table->entries[table->count].kind = is_func ? "function" : "identifier";
-            table->entries[table->count].first_line = tokens->items[i].line;
-            table->entries[table->count].count = 1;
-            table->count++;
-        }
-    }
-
-    return 1;
-}
-
-void symbol_table_print(const SymbolTable *table)
+void print_symbol_table(const SymbolTable *table)
 {
     printf("\n------- SYMBOL TABLE (%lu unique identifiers) -------\n",
            (unsigned long)table->count);
@@ -996,29 +741,37 @@ void symbol_table_print(const SymbolTable *table)
         printf("-------------------------------------------------------------------------\n");
         return;
     }
-
     printf("-------------------------------------------------------------------------\n");
     printf("%-25s %-15s %12s %10s\n", "NAME", "KIND", "FIRST LINE", "COUNT");
     printf("-------------------------------------------------------------------------\n");
-
     for (size_t i = 0; i < table->count; i++) {
         printf("%-25s %-15s %12d %10lu\n",
-               table->entries[i].name,
-               table->entries[i].kind,
-               table->entries[i].first_line,
-               (unsigned long)table->entries[i].count);
+               table->items[i].name,
+               table->items[i].kind,
+               table->items[i].first_line,
+               (unsigned long)table->items[i].count);
     }
-
     printf("-------------------------------------------------------------------------\n");
 }
 
-void symbol_table_free(SymbolTable *table)
+void free_tokens(TokenList *tokens)
+{
+    for (size_t i = 0; i < tokens->count; i++) {
+        free(tokens->items[i].lexeme);
+    }
+    free(tokens->items);
+    tokens->items = NULL;
+    tokens->count = 0;
+    tokens->capacity = 0;
+}
+
+void free_symbol_table(SymbolTable *table)
 {
     for (size_t i = 0; i < table->count; i++) {
-        free(table->entries[i].name);
+        free(table->items[i].name);
     }
-    free(table->entries);
-    table->entries = NULL;
+    free(table->items);
+    table->items = NULL;
     table->count = 0;
     table->capacity = 0;
 }

@@ -3,73 +3,66 @@
 
 #include <stddef.h>
 
+/* All token categories produced by the lexer. */
 typedef enum {
-    TOKEN_KEYWORD,
-    TOKEN_IDENTIFIER,
-    TOKEN_INTEGER_CONSTANT,
-    TOKEN_FLOATING_CONSTANT,
-    TOKEN_STRING_LITERAL,
-    TOKEN_CHAR_LITERAL,
-    TOKEN_OPERATOR,
-    TOKEN_SPECIAL_SYMBOL,
-    TOKEN_PREPROCESSOR,
-    TOKEN_INVALID_CONSTANT,
-    TOKEN_INVALID_STRING,
-    TOKEN_INVALID_CHAR,
-    TOKEN_UNKNOWN,
-    TOKEN_TYPE_COUNT
+    TOK_KEYWORD,
+    TOK_IDENTIFIER,
+    TOK_INT,
+    TOK_FLOAT,
+    TOK_STRING,
+    TOK_CHAR,
+    TOK_OPERATOR,
+    TOK_SYMBOL,
+    TOK_PREPROCESSOR,
+    TOK_INVALID_NUM,
+    TOK_INVALID_STR,
+    TOK_INVALID_CHAR,
+    TOK_UNKNOWN,
+    TOK_COUNT
 } TokenType;
 
+/* One token: type + copied text + source line number. */
 typedef struct {
     TokenType type;
     char *lexeme;
     int line;
 } Token;
 
+/* Growable array of tokens (uses malloc/realloc). */
 typedef struct {
     Token *items;
     size_t count;
     size_t capacity;
 } TokenList;
 
+/* One unique identifier entry in the symbol table. */
 typedef struct {
     char *name;
-    const char *kind;
+    const char *kind;   /* "function" or "identifier" */
     int first_line;
     size_t count;
-} SymbolEntry;
+} Symbol;
 
+/* Growable symbol table (uses malloc/realloc). */
 typedef struct {
-    SymbolEntry *entries;
+    Symbol *items;
     size_t count;
     size_t capacity;
 } SymbolTable;
 
-/* File validation and loading (uses file handling + dynamic memory allocation). */
-int validate_filename(const char *filename);
-char *read_source_file(const char *filename, size_t *out_size);
+/* Main pipeline functions (implemented in lexer.c). */
+int is_valid_c_file(const char *filename);
+char *read_file(const char *filename, size_t *out_size);
+int remove_comments(char *src);
+void remove_extra_spaces(char *src);
+int tokenize(const char *code, TokenList *tokens);
+int build_symbol_table(SymbolTable *table, const TokenList *tokens);
 
-/* Source preprocessing (in-place using pointers). */
-int remove_comments(char *data);
-void remove_extra_spaces(char *data);
-
-/* Token utilities and dynamic token list management. */
-int is_keyword(const char *str);
-const char *token_type_name(TokenType type);
-void token_list_init(TokenList *list);
-int token_list_push(TokenList *list, TokenType type, const char *start, size_t len, int line);
-void token_list_free(TokenList *list);
-
-/* Lexical analysis and reporting. */
-int tokenize(const char *data, TokenList *tokens);
+/* Printing and cleanup helpers. */
 void print_tokens(const TokenList *tokens);
-void print_summary(const TokenList *tokens, int error_count);
-int check_missing_semicolon(const char *data, size_t pos, int line_count);
-
-/* Dynamic symbol table for unique identifiers. */
-void symbol_table_init(SymbolTable *table);
-int symbol_table_build(SymbolTable *table, const TokenList *tokens);
-void symbol_table_print(const SymbolTable *table);
-void symbol_table_free(SymbolTable *table);
+void print_summary(const TokenList *tokens, int errors);
+void print_symbol_table(const SymbolTable *table);
+void free_tokens(TokenList *tokens);
+void free_symbol_table(SymbolTable *table);
 
 #endif
